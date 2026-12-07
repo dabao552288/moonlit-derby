@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moonlit Derby — Harbor Lights vs Ember City</title>
+<style>
+ html,body{margin:0;height:100%;overflow:hidden;background:#07101f;font-family:Verdana,Geneva,sans-serif}
+ #wrap{position:fixed;inset:0;display:grid;place-items:center;background:radial-gradient(1000px 600px at 50% 20%,#17365e,#050b16 70%)}
+ canvas{width:min(100vw,160vh);height:min(62.5vw,100vh);display:block;box-shadow:0 18px 70px #000c;cursor:crosshair}
+ #status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="800" aria-label="Moonlit Derby soccer game. Move with WASD or arrows, pass with J, shoot with K or mouse, sprint with Shift."></canvas></div>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+const cv=document.getElementById('game'),ctx=cv.getContext('2d'),statusEl=document.getElementById('status');
+const W=1280,H=800,P={x:92,y:158,w:1096,h:552};P.r=P.x+P.w;P.b=P.y+P.h;P.cx=P.x+P.w/2;P.cy=P.y+P.h/2;
+const GOAL_H=112,TAU=Math.PI*2;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),lerp=(a,b,t)=>a+(b-a)*t;
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y),angTo=(a,b)=>Math.atan2(b.y-a.y,b.x-a.x);
+let seed=20261208;const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296};
+const TEAMS=[
+ {key:'HAR',name:'Harbor Lights',short:'HARBOR',main:'#12b5a5',dark:'#075e63',trim:'#eafffb',gk:'#ffd23f',dir:1},
+ {key:'EMB',name:'Ember City',short:'EMBER',main:'#f26722',dark:'#7c2408',trim:'#2b160d',gk:'#8ee63f',dir:-1}];
+const ROLES=[['GK',.035,.5],['DF',.18,.24],['DF',.18,.76],['MF',.36,.34],['MF',.36,.66],['FW',.47,.30],['FW',.47,.70]];
+const NAMES=[['Vale','Marsh','Ivers','Noor','Pell','Sorin','Kade'],['Rook','Bram','Oska','Fen','Dario','Milo','Tarn']];
+const SKIN=['#f2c79b','#c68863','#8a5638','#f7d7b5','#a96f4c'],HAIR=['#20140d','#4a2b16','#111','#d8b25c','#6b3a1f','#222'];
+let players=[],ball={x:P.cx,y:P.cy,vx:0,vy:0,owner:null,spin:0,lastTouch:0};
+let state='menu',paused=false,score=[0,0],elapsed=0,duration=180,half=1,halfShown=false;
+let difficulty=1,selected=null,keys={},mouse={x:P.r,y:P.cy,down:false},charge=0,charging=false;
+let banner='',bannerT=0,commentary='Welcome to Lantern Park. The harbor fog is lifting and the derby is ready.';
+let stats={shots:[0,0],poss:[0,0],tackles:[0,0],passes:[0,0]},confetti=[],demo=0,goalTeam=0,stateT=0,shake=0,muted=false,time=0;
+let audio=null;
+const q=new URLSearchParams(location.search);demo=+q.get('demo')||0;
+function say(s){statusEl.textContent=s}
+function homePos(pl){const t=TEAMS[pl.team],u=t.dir>0?pl.hx:1-pl.hx;return{x:P.x+u*P.w,y:P.y+pl.hy*P.h}}
+function makePlayers(){players=[];for(let team=0;team<2;team++)ROLES.forEach((r,i)=>{const pl={team,role:r[0],hx:r[1],hy:r[2],x:0,y:0,vx:0,vy:0,face:TEAMS[team].dir>0?0:Math.PI,speed:r[0]==='FW'?218:r[0]==='MF'?205:r[0]==='DF'?196:190,cool:0,decision:rnd(),name:NAMES[team][i],num:[1,4,5,8,10,9,11][i],skin:SKIN[(i+team*2)%SKIN.length],hair:HAIR[(i*2+team)%HAIR.length],run:rnd()*TAU};const h=homePos(pl);pl.x=h.x;pl.y=h.y;players.push(pl)})}
+function kickoff(team){players.forEach(pl=>{const h=homePos(pl);pl.x=h.x;pl.y=h.y;pl.vx=pl.vy=0;pl.face=TEAMS[pl.team].dir>0?0:Math.PI});ball.x=P.cx;ball.y=P.cy;ball.vx=ball.vy=0;const fw=players.find(p=>p.team===team&&p.role==='FW');fw.x=P.cx-TEAMS[team].dir*18;fw.y=P.cy;ball.owner=fw;ball.lastTouch=team;selected=players.find(p=>p.team===0&&p.role==='MF');updateSelected()}
+function resetMatch(){score=[0,0];elapsed=0;half=1;halfShown=false;TEAMS[0].dir=1;TEAMS[1].dir=-1;stats={shots:[0,0],poss:[0,0],tackles:[0,0],passes:[0,0]};makePlayers();kickoff(0);state='play';paused=false;banner='KICK OFF';bannerT=1.6;commentary='Harbor Lights get us under way at Lantern Park.';say('Match started. Harbor Lights versus Ember City.');whistle(1)}
+function updateSelected(){if(ball.owner&&ball.owner.team===0)selected=ball.owner;else if(!selected||selected.team!==0||selected.role==='GK'){let best=null,bd=1e9;players.filter(p=>p.team===0&&p.role!=='GK').forEach(p=>{const d=dist(p,ball);if(d<bd){bd=d;best=p}});selected=best}}
+function switchPlayer(){const c=players.filter(p=>p.team===0&&p.role!=='GK').sort((a,b)=>dist(a,ball)-dist(b,ball));const i=c.indexOf(selected);selected=c[(i+1)%c.length]||c[0];blip(520,.05,.04)}
+function goalX(team){return TEAMS[team].dir>0?P.r:P.x}
+function ownGoalX(team){return TEAMS[team].dir>0?P.x:P.r}
+function shoot(pl,tx,ty,power){ball.owner=null;const a=Math.atan2(ty-ball.y,tx-ball.x);ball.vx=Math.cos(a)*power;ball.vy=Math.sin(a)*power;ball.lastTouch=pl.team;stats.shots[pl.team]++;pl.cool=.35;commentary=pl.team===0?`${pl.name} lets fly for Harbor!`:`${pl.name} shoots for Ember!`;kickSound(power)}
+function passBall(pl,target,through=0){if(!target)return;ball.owner=null;const lead=through?90:28,tx=target.x+TEAMS[pl.team].dir*lead+target.vx*.25,ty=target.y+target.vy*.25;const d=Math.hypot(tx-ball.x,ty-ball.y),a=Math.atan2(ty-ball.y,tx-ball.x),sp=clamp(d*2.1,300,620);ball.vx=Math.cos(a)*sp;ball.vy=Math.sin(a)*sp;ball.lastTouch=pl.team;stats.passes[pl.team]++;pl.cool=.3;if(target.team===0)selected=target;kickSound(320)}
+function bestPass(pl,aimAngle=null){let best=null,bs=-1e9;players.filter(p=>p.team===pl.team&&p!==pl&&p.role!=='GK').forEach(p=>{const a=angTo(pl,p);let s=(p.x-pl.x)*TEAMS[pl.team].dir*.8-dist(pl,p)*.25;if(aimAngle!==null)s-=Math.abs(Math.atan2(Math.sin(a-aimAngle),Math.cos(a-aimAngle)))*260;if(s>bs){bs=s;best=p}});return best}
+function tackle(pl){if(!ball.owner||ball.owner.team===pl.team||pl.cool>0)return;pl.cool=.55;const d=dist(pl,ball.owner);if(d<42){stats.tackles[pl.team]++;const chance=pl.team===0?.72:.48+difficulty*.13;if(rnd()<chance){ball.owner=pl;ball.vx=ball.vy=0;commentary=`${pl.name} wins it cleanly in midfield.`;if(pl.team===0)selected=pl;blip(180,.08,.08)}else{ball.owner=null;ball.vx=(rnd()-.5)*260;ball.vy=(rnd()-.5)*260;commentary='The tackle pokes it loose!'}}} 
+function aiMove(pl,dt){let tx,ty,sp=pl.speed*(pl.team===1?(.88+difficulty*.1):.94);
+ const home=homePos(pl),shift=(ball.x-P.cx)*.18;
+ if(ball.owner===pl){
+   const gx=goalX(pl.team),gy=P.cy+(pl.y<P.cy?-34:34),dGoal=Math.abs(gx-pl.x);
+   pl.decision-=dt;
+   if(pl.role==='GK'){if(pl.decision<=0){passBall(pl,bestPass(pl));pl.decision=1}return}
+   if(dGoal<300&&Math.abs(pl.y-P.cy)<230&&(pl.decision<=0||dGoal<190)){shoot(pl,gx,gy,650+rnd()*180);pl.decision=.8;return}
+   if(pl.decision<=0){const pressure=Math.min(...players.filter(p=>p.team!==pl.team).map(p=>dist(p,pl)));if(pressure<72&&rnd()<.75)passBall(pl,bestPass(pl));pl.decision=.55+rnd()*.7;if(ball.owner!==pl)return}
+   tx=gx;ty=lerp(pl.y,P.cy,.35)+Math.sin(time*2+pl.num)*36;
+ }else if(pl.role==='GK'){
+   tx=ownGoalX(pl.team)+TEAMS[pl.team].dir*34;ty=clamp(ball.y,P.cy-72,P.cy+72);sp=250;
+   if(!ball.owner&&dist(pl,ball)<120&&Math.abs(ball.x-ownGoalX(pl.team))<150){tx=ball.x;ty=ball.y;sp=285}
+ }else{
+   const mates=players.filter(p=>p.team===pl.team&&p.role!=='GK').sort((a,b)=>dist(a,ball)-dist(b,ball));
+   const rank=mates.indexOf(pl),weHave=ball.owner&&ball.owner.team===pl.team;
+   if(!ball.owner&&rank===0){tx=ball.x;ty=ball.y;sp*=1.08}
+   else if(ball.owner&&ball.owner.team!==pl.team&&rank<2){tx=ball.owner.x;ty=ball.owner.y;sp*=rank? .96:1.06;if(dist(pl,ball.owner)<38)tackle(pl)}
+   else{tx=home.x+shift+(weHave?TEAMS[pl.team].dir*55:0);ty=home.y+(ball.y-P.cy)*.08}
+ }
+ moveToward(pl,tx,ty,sp,dt)}
+function moveToward(pl,tx,ty,sp,dt){const dx=tx-pl.x,dy=ty-pl.y,d=Math.hypot(dx,dy);if(d>4){const s=Math.min(sp,d/dt*.9);pl.vx=lerp(pl.vx,dx/d*s,1-Math.exp(-dt*7));pl.vy=lerp(pl.vy,dy/d*s,1-Math.exp(-dt*7));pl.face=Math.atan2(dy,dx)}else{pl.vx*=Math.exp(-dt*8);pl.vy*=Math.exp(-dt*8)}}
+function playerControl(dt){updateSelected();const pl=selected;if(!pl)return;let dx=(keys.d||keys.arrowright?1:0)-(keys.a||keys.arrowleft?1:0),dy=(keys.s||keys.arrowdown?1:0)-(keys.w||keys.arrowup?1:0);const m=Math.hypot(dx,dy);const sprint=(keys.shift)&&stamina>2;stamina=clamp(stamina+(sprint&&m?-24*dt:13*dt),0,100);if(m){dx/=m;dy/=m;const sp=pl.speed*(sprint?1.38:1.08);pl.vx=lerp(pl.vx,dx*sp,1-Math.exp(-dt*10));pl.vy=lerp(pl.vy,dy*sp,1-Math.exp(-dt*10));pl.face=Math.atan2(dy,dx)}else{pl.vx*=Math.exp(-dt*9);pl.vy*=Math.exp(-dt*9)}
+ if(charging)charge=clamp(charge+dt*1.25,0,1)}
+let stamina=100;
+function physics(dt){players.forEach(pl=>{pl.cool=Math.max(0,pl.cool-dt);pl.x+=pl.vx*dt;pl.y+=pl.vy*dt;pl.x=clamp(pl.x,P.x-18,P.r+18);pl.y=clamp(pl.y,P.y-8,P.b+8);pl.run+=Math.hypot(pl.vx,pl.vy)*dt*.055});
+ // gentle separation
+ for(let i=0;i<players.length;i++)for(let j=i+1;j<players.length;j++){const a=players[i],b=players[j],dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy);if(d>0&&d<27){const push=(27-d)/2;a.x-=dx/d*push;a.y-=dy/d*push;b.x+=dx/d*push;b.y+=dy/d*push}}
+ if(ball.owner){const o=ball.owner;stats.poss[o.team]+=dt;const bx=o.x+Math.cos(o.face)*24,by=o.y+Math.sin(o.face)*24;ball.x=lerp(ball.x,bx,1-Math.exp(-dt*18));ball.y=lerp(ball.y,by,1-Math.exp(-dt*18));ball.vx=o.vx;ball.vy=o.vy}
+ else{ball.x+=ball.vx*dt;ball.y+=ball.vy*dt;const f=Math.exp(-dt*.72);ball.vx*=f;ball.vy*=f;ball.spin+=Math.hypot(ball.vx,ball.vy)*dt*.04;
+  // posts
+  [[P.x,P.cy-GOAL_H/2],[P.x,P.cy+GOAL_H/2],[P.r,P.cy-GOAL_H/2],[P.r,P.cy+GOAL_H/2]].forEach(post=>{const dx=ball.x-post[0],dy=ball.y-post[1],d=Math.hypot(dx,dy);if(d<13&&d>0){ball.x=post[0]+dx/d*13;ball.y=post[1]+dy/d*13;const dot=ball.vx*dx/d+ball.vy*dy/d;ball.vx-=1.75*dot*dx/d;ball.vy-=1.75*dot*dy/d;commentary='Off the post! So close.';blip(900,.12,.07)}});
+  // pickup / GK save
+  let near=null,nd=1e9;players.forEach(pl=>{if(pl.cool>0)return;const d=dist(pl,ball);if(d<nd){nd=d;near=pl}});
+  const spd=Math.hypot(ball.vx,ball.vy);
+  if(near&&nd<(near.role==='GK'?34:25)){if(spd>560&&near.role!=='GK'){ball.vx*=-.28;ball.vy*=-.28;ball.x+=ball.vx*.03;commentary='Blocked! Bodies on the line.'}else{ball.owner=near;ball.lastTouch=near.team;near.face=TEAMS[near.team].dir>0?0:Math.PI;near.decision=Math.max(near.decision,.45);if(near.team===0)selected=near;if(near.role==='GK')commentary=`${near.name} gathers it safely.`}}
+ }
+ checkBounds()}
+function restartBall(team,x,y,label){ball.x=x;ball.y=y;ball.vx=ball.vy=0;const c=players.filter(p=>p.team===team&&p.role!=='GK').sort((a,b)=>Math.hypot(a.x-x,a.y-y)-Math.hypot(b.x-x,b.y-y))[0];c.x=x-TEAMS[team].dir*20;c.y=y;ball.owner=c;banner=label;bannerT=1.25;commentary=label==='THROW-IN'?`${TEAMS[team].name} restart from the touchline.`:label==='CORNER'?`Corner to ${TEAMS[team].name}. The big players come up.`:`Goal kick to ${TEAMS[team].name}.`;if(team===0)selected=c;whistle(1)}
+function checkBounds(){if(state!=='play')return;const inMouth=Math.abs(ball.y-P.cy)<GOAL_H/2-4;
+ if(ball.x<P.x-8||ball.x>P.r+8){if(inMouth){onGoal(ball.x>P.r?(TEAMS[0].dir>0?0:1):(TEAMS[0].dir>0?1:0));return}
+   const attackingRight=ball.x>P.r,last=ball.lastTouch,defTeam=attackingRight?(TEAMS[0].dir>0?1:0):(TEAMS[0].dir>0?0:1);
+   if(last===defTeam)restartBall(1-defTeam,attackingRight?P.r-42:P.x+42,ball.y<P.cy?P.y+42:P.b-42,'CORNER');
+   else restartBall(defTeam,attackingRight?P.r-90:P.x+90,P.cy,'GOAL KICK');return}
+ if(ball.y<P.y-6||ball.y>P.b+6){restartBall(1-ball.lastTouch,clamp(ball.x,P.x+50,P.r-50),ball.y<P.y?P.y+24:P.b-24,'THROW-IN')}}
+function onGoal(team){score[team]++;goalTeam=team;state='goal';stateT=3.2;banner='GOAL!';bannerT=3;shake=8;commentary=`GOAL for ${TEAMS[team].name}! Lantern Park erupts.`;say(`Goal. Harbor ${score[0]}, Ember ${score[1]}.`);spawnConfetti(team);whistle(2);cheer()}
+function spawnConfetti(team){for(let i=0;i<170;i++)confetti.push({x:P.cx+(rnd()-.5)*760,y:120+rnd()*80,vx:(rnd()-.5)*180,vy:60+rnd()*190,r:rnd()*TAU,c:[TEAMS[team].main,'#fff','#ffd23f','#7dd7ff'][i%4],s:4+rnd()*6})}
+function endHalf(){half=2;TEAMS[0].dir=-1;TEAMS[1].dir=1;state='half';stateT=3.4;banner='HALF TIME';bannerT=3.2;commentary=`Half time: Harbor ${score[0]}–${score[1]} Ember. Teams swap ends.`;whistle(2)}
+function endMatch(){state='full';banner='FULL TIME';bannerT=99;commentary=score[0]===score[1]?'Honours even in the Moonlit Derby.':`${TEAMS[score[0]>score[1]?0:1].name} take the Moonlit Derby!`;say(`Full time. Harbor ${score[0]}, Ember ${score[1]}.`);spawnConfetti(score[0]>=score[1]?0:1);whistle(3);cheer()}
+function update(dt){time+=dt;bannerT=Math.max(0,bannerT-dt);shake*=Math.exp(-dt*5);
+ confetti=confetti.filter(c=>c.y<H+20);confetti.forEach(c=>{c.x+=c.vx*dt+Math.sin(time*3+c.r)*35*dt;c.y+=c.vy*dt;c.r+=dt*5});
+ if(demo||paused)return;
+ if(state==='goal'||state==='half'){stateT-=dt;players.forEach(pl=>{if(state==='goal'&&pl.team===goalTeam){pl.vy-=Math.sin(time*9+pl.num)*22*dt}pl.x+=pl.vx*dt*.25;pl.y+=pl.vy*dt*.25});if(stateT<=0){const wasHalf=state==='half';if(elapsed>=duration)endMatch();else{state='play';kickoff(wasHalf?1:1-goalTeam);banner=wasHalf?'SECOND HALF':'KICK OFF';bannerT=1.2}}return}
+ if(state!=='play')return;
+ elapsed+=dt;if(half===1&&elapsed>=duration/2&&!halfShown){halfShown=true;endHalf();return}
+ if(elapsed>=duration){elapsed=duration;endMatch();return}
+ playerControl(dt);
+ players.forEach(pl=>{if(pl!==selected||ball.owner&&ball.owner.team===1&&pl===selected&&false)aiMove(pl,dt);else if(pl!==selected)aiMove(pl,dt)});
+ // selected teammate AI teammates handled above; selected is human. Ember all AI.
+ physics(dt);updateSelected()}
+function fmtClock(){const mins=elapsed/duration*90,m=Math.floor(mins),s=Math.floor((mins-m)*60);return String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')}
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r)}
+function text(s,x,y,size,color='#fff',align='center',weight=800){ctx.fillStyle=color;ctx.font=`${weight} ${size}px Verdana,Geneva,sans-serif`;ctx.textAlign=align;ctx.textBaseline='middle';ctx.fillText(s,x,y)}
+function drawStadium(){const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#0a1c38');g.addColorStop(.22,'#12325c');g.addColorStop(.23,'#1c5c35');g.addColorStop(1,'#123d25');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ // stands + crowd
+ ctx.fillStyle='#102847';ctx.fillRect(0,0,W,118);ctx.fillStyle='#0b1d36';ctx.fillRect(0,92,W,28);
+ for(let i=0;i<950;i++){const x=(i*47)%W,y=8+((i*29)%82),c=['#d9e7ff','#f4c95d','#54d1c5','#f26722','#ffffff','#8fb7ff'][i%6];ctx.fillStyle=c;ctx.globalAlpha=.55+((i*13)%40)/100;ctx.fillRect(x,y+Math.sin(time*3+i)*1.2,3,4)}ctx.globalAlpha=1;
+ // floodlights
+ [90,1190].forEach(x=>{const rg=ctx.createRadialGradient(x,28,4,x,28,190);rg.addColorStop(0,'rgba(255,250,200,.75)');rg.addColorStop(1,'rgba(255,250,200,0)');ctx.fillStyle=rg;ctx.fillRect(x-190,0,380,230);ctx.fillStyle='#eef6ff';for(let r=0;r<3;r++)for(let c=0;c<5;c++){ctx.beginPath();ctx.arc(x-24+c*12,16+r*11,4,0,TAU);ctx.fill()}});
+ text('LANTERN PARK',P.cx,20,15,'#bcd7ff');}
+function drawPitch(){ctx.save();if(shake>.2)ctx.translate((rnd()-.5)*shake,(rnd()-.5)*shake);
+ // apron + boards
+ ctx.fillStyle='#0d3d24';ctx.fillRect(P.x-46,P.y-30,P.w+92,P.h+62);
+ const boards=['MOONLIT DERBY','HARBOR LIGHTS','EMBER CITY','LANTERN PARK','PLAY BRIGHT'];for(let i=0;i<8;i++){ctx.fillStyle=i%2?'#0e4d64':'#f2f6ff';ctx.fillRect(P.x-42+i*148,P.y-30,146,24);text(boards[i%boards.length],P.x+31+i*148,P.y-18,12,i%2?'#dffaff':'#12325c')}
+ for(let i=0;i<14;i++){ctx.fillStyle=i%2?'#2e9e4f':'#35ad57';ctx.fillRect(P.x+i*P.w/14,P.y,P.w/14+1,P.h)}
+ const vg=ctx.createRadialGradient(P.cx,P.cy,200,P.cx,P.cy,780);vg.addColorStop(0,'rgba(255,255,220,.10)');vg.addColorStop(1,'rgba(0,0,0,.18)');ctx.fillStyle=vg;ctx.fillRect(P.x,P.y,P.w,P.h);
+ ctx.strokeStyle='rgba(255,255,255,.92)';ctx.lineWidth=3;ctx.strokeRect(P.x,P.y,P.w,P.h);
+ ctx.beginPath();ctx.moveTo(P.cx,P.y);ctx.lineTo(P.cx,P.b);ctx.stroke();ctx.beginPath();ctx.arc(P.cx,P.cy,78,0,TAU);ctx.stroke();ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(P.cx,P.cy,4,0,TAU);ctx.fill();
+ // boxes
+ [[P.x,1],[P.r,-1]].forEach(([gx,d])=>{ctx.strokeRect(d>0?gx:gx-150,P.cy-150,150,300);ctx.strokeRect(d>0?gx:gx-62,P.cy-82,62,164);ctx.beginPath();ctx.arc(gx+d*108,P.cy,3.5,0,TAU);ctx.fill();ctx.beginPath();ctx.arc(gx+d*150,P.cy,58,d>0?-0.93:Math.PI-0.93,d>0?0.93:Math.PI+0.93,d<0);ctx.stroke()});
+ // corners
+ [[P.x,P.y,0],[P.r,P.y,Math.PI/2],[P.r,P.b,Math.PI],[P.x,P.b,-Math.PI/2]].forEach(c=>{ctx.beginPath();ctx.arc(c[0],c[1],14,c[2],c[2]+Math.PI/2);ctx.stroke()});
+ drawGoal(P.x,-1);drawGoal(P.r,1);
+ // aim line
+ if(state==='play'&&ball.owner&&ball.owner.team===0){ctx.save();ctx.setLineDash([5,8]);ctx.strokeStyle=charging?'rgba(255,210,63,.9)':'rgba(255,255,255,.35)';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(ball.x,ball.y);ctx.lineTo(mouse.x,mouse.y);ctx.stroke();ctx.restore()}
+ players.slice().sort((a,b)=>a.y-b.y).forEach(drawPlayer);drawBall();ctx.restore()}
+function drawGoal(gx,d){const x=d<0?gx-34:gx;ctx.fillStyle='rgba(240,248,255,.20)';ctx.fillRect(x,P.cy-GOAL_H/2,34,GOAL_H);ctx.strokeStyle='rgba(255,255,255,.55)';ctx.lineWidth=1;for(let i=0;i<=4;i++){ctx.beginPath();ctx.moveTo(x+i*8.5,P.cy-GOAL_H/2);ctx.lineTo(x+i*8.5,P.cy+GOAL_H/2);ctx.stroke()}for(let i=0;i<=7;i++){ctx.beginPath();ctx.moveTo(x,P.cy-GOAL_H/2+i*GOAL_H/7);ctx.lineTo(x+34,P.cy-GOAL_H/2+i*GOAL_H/7);ctx.stroke()}ctx.strokeStyle='#fff';ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(gx,P.cy-GOAL_H/2);ctx.lineTo(gx,P.cy+GOAL_H/2);ctx.stroke();ctx.fillStyle='#fff';[P.cy-GOAL_H/2,P.cy+GOAL_H/2].forEach(y=>{ctx.beginPath();ctx.arc(gx,y,5,0,TAU);ctx.fill()})}
+function drawPlayer(pl){const t=TEAMS[pl.team],sp=Math.hypot(pl.vx,pl.vy),bob=Math.sin(pl.run*2)*Math.min(3,sp*.012);
+ ctx.fillStyle='rgba(0,0,0,.30)';ctx.beginPath();ctx.ellipse(pl.x+4,pl.y+17,17,6,0,0,TAU);ctx.fill();
+ if(pl===selected&&state!=='menu'){ctx.strokeStyle='#ffd23f';ctx.lineWidth=3;ctx.beginPath();ctx.ellipse(pl.x,pl.y+15,22,9,0,0,TAU);ctx.stroke();ctx.fillStyle='#ffd23f';ctx.beginPath();ctx.moveTo(pl.x,pl.y-38);ctx.lineTo(pl.x-7,pl.y-48);ctx.lineTo(pl.x+7,pl.y-48);ctx.closePath();ctx.fill()}
+ // legs
+ const swing=Math.sin(pl.run*2)*Math.min(10,sp*.045);ctx.strokeStyle=pl.skin;ctx.lineWidth=6;ctx.lineCap='round';
+ ctx.beginPath();ctx.moveTo(pl.x-5,pl.y+8);ctx.lineTo(pl.x-6+swing*.5,pl.y+19);ctx.moveTo(pl.x+5,pl.y+8);ctx.lineTo(pl.x+6-swing*.5,pl.y+19);ctx.stroke();
+ ctx.fillStyle='#151515';ctx.beginPath();ctx.ellipse(pl.x-6+swing*.5,pl.y+20,6,3,0,0,TAU);ctx.ellipse(pl.x+6-swing*.5,pl.y+20,6,3,0,0,TAU);ctx.fill();
+ // shorts + jersey
+ ctx.fillStyle=pl.team===0?'#f4fffd':'#24130d';rr(pl.x-11,pl.y+2+bob*.3,22,11,4);ctx.fill();
+ const jersey=pl.role==='GK'?t.gk:t.main;ctx.fillStyle=jersey;rr(pl.x-14,pl.y-16+bob,28,23,8);ctx.fill();
+ ctx.save();rr(pl.x-14,pl.y-16+bob,28,23,8);ctx.clip();ctx.fillStyle=pl.role==='GK'?'rgba(0,0,0,.25)':t.trim;if(pl.team===0){ctx.fillRect(pl.x-3,pl.y-16+bob,6,23)}else{ctx.fillRect(pl.x-14,pl.y-8+bob,28,5)}ctx.restore();
+ ctx.strokeStyle='rgba(0,0,0,.25)';ctx.lineWidth=1.5;rr(pl.x-14,pl.y-16+bob,28,23,8);ctx.stroke();
+ // arms
+ ctx.strokeStyle=pl.skin;ctx.lineWidth=5;const ax=Math.cos(pl.face)*5;ctx.beginPath();ctx.moveTo(pl.x-13,pl.y-10+bob);ctx.lineTo(pl.x-18+ax,pl.y+3+bob);ctx.moveTo(pl.x+13,pl.y-10+bob);ctx.lineTo(pl.x+18+ax,pl.y+3+bob);ctx.stroke();
+ // head/hair
+ ctx.fillStyle=pl.skin;ctx.beginPath();ctx.arc(pl.x,pl.y-24+bob,9,0,TAU);ctx.fill();ctx.fillStyle=pl.hair;ctx.beginPath();ctx.arc(pl.x,pl.y-27+bob,9,Math.PI,TAU);ctx.fill();ctx.fillRect(pl.x-9,pl.y-28+bob,18,4);
+ text(String(pl.num),pl.x,pl.y-4+bob,11,pl.team===0?'#075e63':'#fff');
+ if(ball.owner===pl){ctx.strokeStyle='rgba(255,255,255,.75)';ctx.lineWidth=2;ctx.beginPath();ctx.arc(pl.x,pl.y-2,21,0,TAU);ctx.stroke()}}
+function drawBall(){ctx.fillStyle='rgba(0,0,0,.32)';ctx.beginPath();ctx.ellipse(ball.x+3,ball.y+9,11,4,0,0,TAU);ctx.fill();ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(ball.x,ball.y,10,0,TAU);ctx.fill();ctx.strokeStyle='#cbd5e1';ctx.stroke();ctx.fillStyle='#172033';for(let i=0;i<5;i++){const a=ball.spin+i*TAU/5;ctx.beginPath();ctx.arc(ball.x+Math.cos(a)*6,ball.y+Math.sin(a)*6,2.6,0,TAU);ctx.fill()}ctx.beginPath();ctx.arc(ball.x,ball.y,3,0,TAU);ctx.fill()}
+function drawHUD(){ // scoreboard
+ ctx.fillStyle='rgba(5,15,32,.92)';rr(392,34,496,66,14);ctx.fill();ctx.strokeStyle='#3d6ea5';ctx.lineWidth=2;rr(392,34,496,66,14);ctx.stroke();
+ ctx.fillStyle=TEAMS[0].main;rr(404,46,128,42,9);ctx.fill();ctx.fillStyle=TEAMS[1].main;rr(748,46,128,42,9);ctx.fill();
+ text('HARBOR',468,67,19,'#fff');text('EMBER',812,67,19,'#fff');text(`${score[0]}  –  ${score[1]}`,640,60,34,'#fff');text(`${fmtClock()}  ·  ${half===1?'1ST':'2ND'} HALF`,640,88,14,'#ffd23f');
+ // stamina + charge
+ text('SPRINT',72,52,11,'#bcd7ff','left');ctx.fillStyle='#223a5c';rr(72,62,150,12,6);ctx.fill();ctx.fillStyle=stamina>25?'#37e0a0':'#ffcf4d';rr(72,62,150*stamina/100,12,6);ctx.fill();
+ if(charging){text('SHOT POWER',72,92,11,'#ffd23f','left');ctx.fillStyle='#223a5c';rr(72,102,150,12,6);ctx.fill();ctx.fillStyle='#ff7043';rr(72,102,150*charge,12,6);ctx.fill()}
+ text(muted?'M · SOUND OFF':'M · SOUND ON',1208,52,11,'#bcd7ff','right');text(['ROOKIE','PRO','DERBY'][difficulty],1208,74,12,'#ffd23f','right');
+ // commentary + controls
+ ctx.fillStyle='rgba(4,12,24,.88)';ctx.fillRect(0,742,W,58);text('◉ '+commentary,28,762,16,'#eaf4ff','left',600);
+ text('WASD move · SHIFT sprint · J pass · L through · K / hold SPACE / click shoot · E tackle · Q switch · P pause',28,786,13,'#9fc0e8','left',600);
+ const poss=stats.poss[0]+stats.poss[1]>0?Math.round(stats.poss[0]/(stats.poss[0]+stats.poss[1])*100):50;
+ text(`Shots ${stats.shots[0]}–${stats.shots[1]} · Possession ${poss}%`,1252,786,13,'#9fc0e8','right',600)}
+function panel(x,y,w,h){ctx.fillStyle='rgba(6,18,38,.94)';rr(x,y,w,h,22);ctx.fill();ctx.strokeStyle='#57c8bd';ctx.lineWidth=3;rr(x,y,w,h,22);ctx.stroke()}
+function button(x,y,w,h,label,active){ctx.fillStyle=active?'#ffd23f':'#17365e';rr(x,y,w,h,12);ctx.fill();ctx.strokeStyle=active?'#fff2b0':'#3d6ea5';ctx.lineWidth=2;rr(x,y,w,h,12);ctx.stroke();text(label,x+w/2,y+h/2,16,active?'#263238':'#fff')}
+function drawMenu(){panel(300,150,680,500);text('MOONLIT DERBY',640,215,52,'#fff');text('HARBOR LIGHTS  vs  EMBER CITY',640,258,19,'#7de8dc');
+ text('A complete 7-a-side night match at Lantern Park.',640,298,17,'#dbeafe','center',600);
+ text('Dribble, pass, tackle and shoot. Two halves, real clock,',640,330,16,'#bcd7ff','center',600);
+ text('throw-ins, corners, goal kicks — and a final whistle.',640,356,16,'#bcd7ff','center',600);
+ text('DIFFICULTY',640,402,13,'#ffd23f');['1 ROOKIE','2 PRO','3 DERBY'].forEach((s,i)=>button(395+i*170,420,150,44,s,difficulty===i));
+ text('MATCH LENGTH',640,492,13,'#ffd23f');[[120,'2 MIN'],[180,'3 MIN'],[300,'5 MIN']].forEach((o,i)=>button(395+i*170,510,150,44,o[1],duration===o[0]));
+ button(490,578,300,56,'▶  KICK OFF',true);text('Enter to start · mouse aims your shot',640,662,13,'#9fc0e8','center',600)}
+function drawFull(){panel(330,170,620,450);text('🏆',640,232,46,'#ffd23f');text('FULL TIME',640,282,42,'#fff');
+ text(`HARBOR ${score[0]} – ${score[1]} EMBER`,640,336,36,'#7de8dc');
+ text(score[0]===score[1]?'Honours even under the lanterns.':`${TEAMS[score[0]>score[1]?0:1].name} win the Moonlit Derby!`,640,382,18,'#fff','center',700);
+ const poss=stats.poss[0]+stats.poss[1]>0?Math.round(stats.poss[0]/(stats.poss[0]+stats.poss[1])*100):50;
+ text(`Shots  ${stats.shots[0]} – ${stats.shots[1]}      Possession  ${poss}% – ${100-poss}%`,640,432,16,'#bcd7ff','center',600);
+ text(`Passes  ${stats.passes[0]} – ${stats.passes[1]}      Tackles  ${stats.tackles[0]} – ${stats.tackles[1]}`,640,462,16,'#bcd7ff','center',600);
+ button(490,508,300,56,'↻  REMATCH',true);text('Press R for an instant rematch',640,596,13,'#9fc0e8','center',600)}
+function draw(){ctx.clearRect(0,0,W,H);drawStadium();drawPitch();drawHUD();
+ confetti.forEach(c=>{ctx.save();ctx.translate(c.x,c.y);ctx.rotate(c.r);ctx.fillStyle=c.c;ctx.fillRect(-c.s/2,-c.s/4,c.s,c.s/2);ctx.restore()});
+ if(bannerT>0&&state!=='menu'&&state!=='full'){ctx.save();ctx.globalAlpha=clamp(bannerT,0,1);ctx.fillStyle='rgba(4,12,24,.55)';ctx.fillRect(0,330,W,112);text(banner,640,386,64,banner==='GOAL!'?'#ffd23f':'#fff');ctx.restore()}
+ if(state==='menu')drawMenu();if(state==='full')drawFull();
+ if(paused){ctx.fillStyle='rgba(3,8,18,.66)';ctx.fillRect(0,0,W,H);panel(440,300,400,190);text('PAUSED',640,360,38,'#fff');text('P to resume · R to restart',640,420,16,'#bcd7ff','center',600)}}
+// ---------- audio (all synthesized, no assets) ----------
+function ensureAudio(){if(!audio){try{audio=new(window.AudioContext||window.webkitAudioContext)()}catch(e){}}if(audio&&audio.state==='suspended')audio.resume()}
+function tone(f,dur,type='sine',vol=.08,slide=0){if(muted||!audio)return;const o=audio.createOscillator(),g=audio.createGain();o.type=type;o.frequency.value=f;if(slide)o.frequency.exponentialRampToValueAtTime(Math.max(40,f+slide),audio.currentTime+dur);g.gain.setValueAtTime(vol,audio.currentTime);g.gain.exponentialRampToValueAtTime(.0001,audio.currentTime+dur);o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+dur)}
+function blip(f,d,v){ensureAudio();tone(f,d,'triangle',v)}
+function kickSound(p){ensureAudio();tone(120+p*.08,.09,'sine',.12,-70)}
+function whistle(n){ensureAudio();for(let i=0;i<n;i++)setTimeout(()=>tone(2350,.32,'square',.035),i*380)}
+function cheer(){if(muted||!audio)return;const len=audio.sampleRate*1.4,buf=audio.createBuffer(1,len,audio.sampleRate),d=buf.getChannelData(0);for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*(1-i/len)*.5;const src=audio.createBufferSource(),f=audio.createBiquadFilter(),g=audio.createGain();src.buffer=buf;f.type='bandpass';f.frequency.value=900;g.gain.value=.16;src.connect(f).connect(g).connect(audio.destination);src.start()}
+// ---------- input ----------
+function canvasPos(e){const r=cv.getBoundingClientRect();return{x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height}}
+cv.addEventListener('mousemove',e=>{mouse={...mouse,...canvasPos(e)}});
+cv.addEventListener('mousedown',e=>{ensureAudio();const p=canvasPos(e);mouse={...mouse,...p,down:true};
+ if(state==='menu'){['x'].forEach(()=>{});for(let i=0;i<3;i++){if(p.x>395+i*170&&p.x<545+i*170&&p.y>420&&p.y<464)difficulty=i;if(p.x>395+i*170&&p.x<545+i*170&&p.y>510&&p.y<554)duration=[120,180,300][i]}if(p.x>490&&p.x<790&&p.y>578&&p.y<634)resetMatch();return}
+ if(state==='full'){if(p.x>490&&p.x<790&&p.y>508&&p.y<564)resetMatch();return}
+ if(state==='play'&&!paused&&ball.owner&&ball.owner.team===0){const d=dist(ball,p);shoot(ball.owner,p.x,p.y,clamp(430+d*.55,520,940))}});
+addEventListener('mouseup',()=>mouse.down=false);
+addEventListener('keydown',e=>{const k=e.key.toLowerCase();keys[k]=true;if(k===' ')keys.space=true;if([' ','arrowup','arrowdown','arrowleft','arrowright','tab'].includes(k))e.preventDefault();ensureAudio();
+ if(state==='menu'){if(k==='enter')resetMatch();if(k==='1')difficulty=0;if(k==='2')difficulty=1;if(k==='3')difficulty=2;return}
+ if(k==='m'){muted=!muted;return}if(k==='p'&&(state==='play'))paused=!paused;if(k==='r')resetMatch();
+ if(state!=='play'||paused)return;
+ if(k==='q'||k==='tab')switchPlayer();
+ if(k==='e'&&selected)tackle(selected);
+ if(ball.owner&&ball.owner.team===0){const o=ball.owner;
+  if(k==='j')passBall(o,bestPass(o,angTo(o,mouse)));
+  if(k==='l')passBall(o,bestPass(o,angTo(o,mouse)),1);
+  if(k==='k')shoot(o,goalX(0),clamp(mouse.y,P.cy-48,P.cy+48),820);
+  if(k===' '&&!charging){charging=true;charge=0}}});
+addEventListener('keyup',e=>{const k=e.key.toLowerCase();keys[k]=false;if(k===' '){keys.space=false;if(charging){charging=false;if(state==='play'&&ball.owner&&ball.owner.team===0)shoot(ball.owner,mouse.x,mouse.y,480+charge*520);charge=0}}});
+// ---------- demo states for screenshots (real game renders) ----------
+function setupDemo(){makePlayers();if(demo===1){state='menu';kickoff(0);commentary='Welcome to Lantern Park for the Moonlit Derby.'}
+ else if(demo===2){state='play';score=[1,1];elapsed=duration*.64;half=2;TEAMS[0].dir=-1;TEAMS[1].dir=1;kickoff(0);const o=players.find(p=>p.team===0&&p.role==='FW');o.x=390;o.y=330;o.face=Math.PI;ball.owner=o;ball.x=366;ball.y=330;selected=o;mouse={x:92,y:400};commentary='Sorin drives Harbor forward — one touch from a shot!';stats.shots=[6,5];stats.poss=[54,46]}
+ else if(demo===3){state='goal';score=[2,1];elapsed=duration*.81;half=2;goalTeam=0;banner='GOAL!';bannerT=99;kickoff(0);ball.x=P.x-16;ball.y=P.cy-18;ball.owner=null;commentary='GOAL for Harbor Lights! Lantern Park erupts.';stats.shots=[9,7];stats.poss=[57,43];for(let i=0;i<220;i++)confetti.push({x:rnd()*W,y:110+rnd()*430,vx:0,vy:0,r:rnd()*TAU,c:['#12b5a5','#fff','#ffd23f','#7dd7ff'][i%4],s:5+rnd()*6})}
+ else if(demo===4){state='full';score=[3,2];elapsed=duration;half=2;kickoff(0);bannerT=0;commentary='Harbor Lights take the Moonlit Derby!';stats={shots:[11,9],poss:[56,44],tackles:[8,7],passes:[64,51]};for(let i=0;i<160;i++)confetti.push({x:rnd()*W,y:90+rnd()*300,vx:0,vy:0,r:rnd()*TAU,c:['#12b5a5','#fff','#ffd23f'][i%3],s:5+rnd()*6})}}
+makePlayers();kickoff(0);if(demo)setupDemo();
+let last=performance.now();function frame(now){const dt=Math.min(.033,(now-last)/1000);last=now;update(dt);draw();requestAnimationFrame(frame)}requestAnimationFrame(frame);
+</script>
+</body>
+</html>
